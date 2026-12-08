@@ -1,0 +1,297 @@
+/**
+ * SIGAP KLHP – Backend Google Apps Script
+ * Database: Google Sheets · Foto: Google Drive · Notifikasi: Gmail
+ * Panduan lengkap ada di README (lihat paket).
+ */
+const CFG = {
+  NAMA_DB: 'SIGAP KLHP – Database',
+  NAMA_FOLDER: 'SIGAP KLHP – Bukti Laporan',
+  EMAIL_NOTIF_ADMIN: 'klhpbemunja2026@gmail.com', // penerima notifikasi laporan baru
+  MAX_FOTO_BYTE: 3 * 1024 * 1024,                  // 3 MB
+  MAX_LAPORAN_PER_HARI_PER_WA: 5,
+  BOX: { latMin: -2.8, latMax: -0.6, lngMin: 100.9, lngMax: 104.7 } // wilayah Jambi
+};
+const KATEGORI = [
+  ['Pencemaran air','#1b6ca8'],['Pencemaran udara','#7a8794'],['Pencemaran tanah','#8b5a2b'],
+  ['Penumpukan sampah','#f28c1b'],['Penebangan pohon','#1f7a4d'],['Kerusakan ekosistem','#8e44ad'],
+  ['Banjir dan drainase','#16a2b8'],['Kerusakan lingkungan lainnya','#c0392b'],
+  ['Fasilitas umum','#0B5D2A'],['Penerangan','#d4a000'],['Parkir','#34495e'],['Akses jalan','#b5651d'],
+  ['Sampah dan kebersihan','#e67e22'],['Fasilitas belajar','#d6336c']
+];
+const STATUS = ['Menunggu Verifikasi','Sedang Diverifikasi','Diterima','Dalam Proses Tindak Lanjut','Selesai','Ditolak'];
+const EDU = ['Tips Sampah','Kampanye Plastik','Pencemaran','Aksi Peduli'];
+const ROLES = ['superadmin','verifikator','editor'];
+const SHEETS = {
+  Users: ['user_id','nama','whatsapp','email','created_at'],
+  Report_Categories: ['name','color'],
+  Reports: ['ticket','created_at','user_id','category','title','description','location','lat','lng','event_date','status','deleted'],
+  Report_History: ['id','ticket','status','note','actor','created_at'],
+  Report_Documents: ['id','ticket','type','url','file_name','created_at'],
+  Articles: ['id','category','title','body','image_url','created_at','updated_by','deleted'],
+  Admin_Users: ['email','nama','role','salt','hash','active','created_at'],
+  Activity_Log: ['ts','actor','action','detail']
+};
+
+/* ================= SETUP (jalankan sekali dari editor) ================= */
+function setup() {
+  const props = PropertiesService.getScriptProperties();
+  let id = props.getProperty('DB_ID'), ss;
+  if (id) ss = SpreadsheetApp.openById(id);
+  else { ss = SpreadsheetApp.create(CFG.NAMA_DB); props.setProperty('DB_ID', ss.getId()); }
+  Object.keys(SHEETS).forEach(n => {
+    let sh = ss.getSheetByName(n) || ss.insertSheet(n);
+    if (sh.getLastRow() === 0) { sh.appendRow(SHEETS[n]); sh.setFrozenRows(1); sh.getRange(1,1,1,SHEETS[n].length).setFontWeight('bold').setBackground('#0B5D2A').setFontColor('#fff'); }
+  });
+  const d = ss.getSheetByName('Sheet1'); if (d && ss.getSheets().length > 1) ss.deleteSheet(d);
+  const cs = ss.getSheetByName('Report_Categories');
+  if (cs.getLastRow() < 2) cs.getRange(2,1,KATEGORI.length,2).setValues(KATEGORI);
+  if (!props.getProperty('FOLDER_ID')) props.setProperty('FOLDER_ID', DriveApp.createFolder(CFG.NAMA_FOLDER).getId());
+  Logger.log('Database siap: ' + ss.getUrl());
+}
+
+/* Buat admin pertama: isi 3 nilai di bawah, jalankan, lalu HAPUS sandinya dari kode. */
+function buatAdminPertama() {
+  const EMAIL = 'ganti-dengan-email-anda@gmail.com', NAMA = 'Admin KLHP', SANDI = 'GANTI-DENGAN-SANDI-KUAT';
+  if (SANDI.indexOf('GANTI') === 0 || SANDI.length < 10) throw new Error('Isi SANDI (min. 10 karakter) dulu.');
+  upsertAdmin_(EMAIL, NAMA, 'superadmin', SANDI);
+  Logger.log('Admin dibuat: ' + EMAIL + '. Sekarang hapus sandi dari kode ini.');
+}
+
+/* Cadangan harian: pasang pemicu dengan menjalankan sekali. */
+function pasangBackupHarian() {
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'backupHarian').forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('backupHarian').timeBased().everyDays(1).atHour(2).create();
+}
+function backupHarian() {
+  const f = DriveApp.getFolderById(prop_('FOLDER_ID'));
+  const nama = 'Backup ' + Utilities.formatDate(new Date(), 'Asia/Jakarta', 'yyyy-MM-dd');
+  DriveApp.getFileById(prop_('DB_ID')).makeCopy(nama, f);
+  const all = f.getFilesByType(MimeType.GOOGLE_SHEETS), list = [];
+  while (all.hasNext()) { const x = all.next(); if (x.getName().indexOf('Backup ') === 0) list.push(x); }
+  list.sort((a,b) => b.getDateCreated() - a.getDateCreated()).slice(30).forEach(x => x.setTrashed(true));
+}
+
+/* ================= WEB APP ================= */
+function doGet() {
+  return HtmlService.createTemplateFromFile('Index').evaluate()
+    .setTitle('SIGAP KLHP – BEM KBM Universitas Jambi')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+function include(n) { return HtmlService.createHtmlOutputFromFile(n).getContent(); }
+
+/* Satu pintu untuk semua panggilan dari halaman. */
+function api(action, p) {
+  try {
+    p = p || {};
+    const pub = { publik: publik_, buatLaporan: buatLaporan_, lacak: lacak_, login: login_ };
+    if (pub[action]) return { ok: true, data: pub[action](p) };
+    const u = sesi_(p.token);
+    const adm = {
+      dataAdmin: () => dataAdmin_(u),
+      ubahStatus: () => { izin_(u, ['superadmin','verifikator']); return ubahStatus_(u, p); },
+      hapusLaporan: () => { izin_(u, ['superadmin']); return hapusLaporan_(u, p); },
+      simpanArtikel: () => { izin_(u, ['superadmin','editor']); return simpanArtikel_(u, p); },
+      hapusArtikel: () => { izin_(u, ['superadmin','editor']); return hapusArtikel_(u, p); },
+      simpanAdmin: () => { izin_(u, ['superadmin']); return simpanAdmin_(u, p); },
+      keluar: () => { CacheService.getScriptCache().remove('t_' + p.token); return true; }
+    };
+    if (!adm[action]) throw new Error('Aksi tidak dikenal.');
+    return { ok: true, data: adm[action]() };
+  } catch (e) { return { ok: false, error: String(e.message || e) }; }
+}
+
+/* ================= PUBLIK ================= */
+function publik_() {
+  const reports = rows_('Reports').filter(r => !r.deleted);
+  const hist = rows_('Report_History'), st = {};
+  hist.forEach(h => { if (!st[h.ticket] || st[h.ticket].created_at <= h.created_at) st[h.ticket] = h; });
+  return {
+    reports: reports.map(r => ({ rid: r.ticket, created_at: r.created_at, category: r.category, title: r.title,
+      location: r.location, lat: Number(r.lat), lng: Number(r.lng), status: st[r.ticket] ? st[r.ticket].status : STATUS[0] }))
+      .sort((a,b) => a.created_at < b.created_at ? 1 : -1).slice(0, 500),
+    articles: rows_('Articles').filter(a => !a.deleted).sort((a,b) => a.created_at < b.created_at ? 1 : -1)
+      .map(a => ({ rid: a.id, category: a.category, title: a.title, body: a.body, image_url: a.image_url, created_at: a.created_at }))
+  };
+}
+
+function buatLaporan_(p) {
+  if (p.website) throw new Error('Ditolak.');                       // honeypot anti-bot
+  const nama = s_(p.nama, 80), wa = String(p.wa || '').replace(/[\s-]/g, ''), email = s_(p.email, 100);
+  const cat = KATEGORI.map(k => k[0]).indexOf(p.cat) >= 0 ? p.cat : '';
+  const judul = s_(p.judul, 120), desk = s_(p.desk, 1500), lok = s_(p.lok, 200);
+  const lat = Number(p.lat), lng = Number(p.lng), tgl = String(p.tgl || '').slice(0, 10);
+  if (nama.length < 3) throw new Error('Nama minimal 3 huruf.');
+  if (!/^(\+62|62|0)8\d{7,12}$/.test(wa)) throw new Error('Nomor WhatsApp tidak valid.');
+  if (email && !/^\S+@\S+\.\S+$/.test(email)) throw new Error('Format email tidak valid.');
+  if (!cat) throw new Error('Kategori tidak valid.');
+  if (judul.length < 5 || desk.length < 20 || lok.length < 5) throw new Error('Judul, deskripsi, dan lokasi belum lengkap.');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(tgl) || new Date(tgl) > new Date()) throw new Error('Tanggal kejadian tidak valid.');
+  const B = CFG.BOX;
+  if (!(lat >= B.latMin && lat <= B.latMax && lng >= B.lngMin && lng <= B.lngMax)) throw new Error('Titik lokasi harus berada di wilayah Jambi.');
+
+  const cache = CacheService.getScriptCache(), key = 'rl_' + wa + '_' + tgl;
+  const n = Number(cache.get(key) || 0);
+  if (n >= CFG.MAX_LAPORAN_PER_HARI_PER_WA) throw new Error('Batas laporan harian untuk nomor ini tercapai.');
+  cache.put(key, String(n + 1), 21600);
+
+  const lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    const ticket = nomorTiket_(), now = iso_();
+    const userId = 'U' + Utilities.getUuid().slice(0, 8).toUpperCase();
+    add_('Users', { user_id: userId, nama: nama, whatsapp: "'" + wa, email: email, created_at: now });
+    add_('Reports', { ticket: ticket, created_at: now, user_id: userId, category: cat, title: judul, description: desk,
+      location: lok, lat: lat, lng: lng, event_date: tgl, status: STATUS[0], deleted: '' });
+    add_('Report_History', { id: Utilities.getUuid(), ticket: ticket, status: STATUS[0], note: 'Laporan diterima sistem', actor: 'Sistem', created_at: now });
+    if (p.foto && p.foto.data) simpanFoto_(ticket, 'bukti', p.foto);
+    lock.releaseLock();
+    kirim_(CFG.EMAIL_NOTIF_ADMIN, '[SIGAP] Laporan baru ' + ticket, 'Kategori: ' + cat + '\nJudul: ' + judul + '\nLokasi: ' + lok + '\n\nBuka dasbor admin untuk memverifikasi.');
+    if (email) kirim_(email, 'Laporan Anda diterima – ' + ticket, 'Halo ' + nama + ',\n\nLaporan "' + judul + '" sudah kami terima.\nNomor tiket: ' + ticket + '\nSimpan nomor ini untuk melacak perkembangan laporan di website SIGAP KLHP.\n\nKementerian Lingkungan Hidup dan Pembangunan\nBEM KBM Universitas Jambi');
+    return { ticket: ticket };
+  } finally { try { lock.releaseLock(); } catch (e) {} }
+}
+
+function lacak_(p) {
+  const t = String(p.ticket || '').trim().toUpperCase().slice(0, 30);
+  const r = rows_('Reports').filter(x => x.ticket === t && !x.deleted)[0];
+  if (!r) return null;
+  return {
+    rid: r.ticket, created_at: r.created_at, category: r.category, title: r.title, description: r.description, location: r.location, status: statusDari_(t),
+    docs: rows_('Report_Documents').filter(d => d.ticket === t).map(d => ({ type: d.type, url: d.url })),
+    hist: rows_('Report_History').filter(h => h.ticket === t).sort((a,b) => a.created_at < b.created_at ? -1 : 1)
+      .map(h => ({ status: h.status, note: h.note, created_at: h.created_at }))
+  };
+}
+
+/* ================= ADMIN ================= */
+function login_(p) {
+  const email = s_(p.email, 100).toLowerCase(), cache = CacheService.getScriptCache(), k = 'lf_' + email;
+  if (Number(cache.get(k) || 0) >= 5) throw new Error('Terlalu banyak percobaan. Coba lagi 15 menit lagi.');
+  const a = rows_('Admin_Users').filter(x => String(x.email).toLowerCase() === email && x.active !== false && String(x.active) !== 'FALSE')[0];
+  if (!a || hash_(a.salt, String(p.sandi || '')) !== a.hash) {
+    cache.put(k, String(Number(cache.get(k) || 0) + 1), 900); log_(email, 'login_gagal', '');
+    Utilities.sleep(800); throw new Error('Email atau sandi salah.');
+  }
+  const token = Utilities.getUuid() + Utilities.getUuid();
+  cache.put('t_' + token, JSON.stringify({ email: a.email, nama: a.nama, role: a.role }), 21600);
+  log_(a.email, 'login', '');
+  return { token: token, nama: a.nama, role: a.role, email: a.email };
+}
+function sesi_(token) {
+  const v = token && CacheService.getScriptCache().get('t_' + token);
+  if (!v) throw new Error('Sesi berakhir. Silakan login lagi.');
+  return JSON.parse(v);
+}
+function izin_(u, roles) { if (roles.indexOf(u.role) < 0) throw new Error('Peran Anda tidak punya izin untuk aksi ini.'); }
+
+function dataAdmin_(u) {
+  const users = {}; rows_('Users').forEach(x => users[x.user_id] = x);
+  const docs = rows_('Report_Documents'), hist = rows_('Report_History');
+  const reports = rows_('Reports').filter(r => !r.deleted).map(r => {
+    const us = users[r.user_id] || {};
+    return { rid: r.ticket, created_at: r.created_at, category: r.category, title: r.title, description: r.description, location: r.location,
+      lat: Number(r.lat), lng: Number(r.lng), event_date: r.event_date, status: statusDari_(r.ticket, hist),
+      nama: us.nama, wa: String(us.whatsapp || '').replace(/^'/, ''), email: us.email,
+      docs: docs.filter(d => d.ticket === r.ticket).map(d => ({ type: d.type, url: d.url })),
+      hist: hist.filter(h => h.ticket === r.ticket).sort((a,b) => a.created_at < b.created_at ? -1 : 1) };
+  }).sort((a,b) => a.created_at < b.created_at ? 1 : -1);
+  const out = { reports: reports, me: u };
+  if (u.role === 'superadmin') {
+    out.admins = rows_('Admin_Users').map(a => ({ email: a.email, nama: a.nama, role: a.role, active: a.active !== false && String(a.active) !== 'FALSE' }));
+    out.log = rows_('Activity_Log').slice(-150).reverse();
+  }
+  return out;
+}
+
+function ubahStatus_(u, p) {
+  const t = s_(p.ticket, 30), st = p.status, note = s_(p.note, 800);
+  if (STATUS.indexOf(st) < 0) throw new Error('Status tidak valid.');
+  if (st === 'Ditolak' && !note) throw new Error('Alasan penolakan wajib diisi.');
+  const r = rows_('Reports').filter(x => x.ticket === t && !x.deleted)[0]; if (!r) throw new Error('Laporan tidak ditemukan.');
+  add_('Report_History', { id: Utilities.getUuid(), ticket: t, status: st, note: note, actor: u.nama, created_at: iso_() });
+  setCell_('Reports', 'ticket', t, 'status', st);
+  if (p.foto && p.foto.data) simpanFoto_(t, 'penanganan', p.foto);
+  log_(u.email, 'ubah_status', t + ' → ' + st);
+  const us = rows_('Users').filter(x => x.user_id === r.user_id)[0];
+  if (us && us.email) kirim_(us.email, 'Status laporan ' + t + ': ' + st,
+    'Halo ' + us.nama + ',\n\nStatus laporan "' + r.title + '" kini: ' + st + '.' + (note ? '\nCatatan: ' + note : '') + (st === 'Selesai' ? '\n\nTerima kasih sudah peduli lingkungan.' : '') + '\n\nKLHP BEM KBM Universitas Jambi');
+  return true;
+}
+function hapusLaporan_(u, p) {
+  const t = s_(p.ticket, 30); setCell_('Reports', 'ticket', t, 'deleted', 'ya'); log_(u.email, 'hapus_laporan', t); return true;
+}
+function simpanArtikel_(u, p) {
+  const cat = EDU.indexOf(p.category) >= 0 ? p.category : EDU[0], judul = s_(p.title, 140), isi = s_(p.body, 1500), img = safeUrl_(p.image_url);
+  if (!judul || !isi) throw new Error('Judul dan isi wajib diisi.');
+  if (p.id && rows_('Articles').some(a => a.id === p.id)) {
+    ['category','title','body','image_url','updated_by'].forEach((c, i) => setCell_('Articles', 'id', p.id, c, [cat, judul, isi, img, u.nama][i]));
+    log_(u.email, 'edit_artikel', p.id);
+  } else {
+    const id = 'ART-' + Utilities.getUuid().slice(0, 6).toUpperCase();
+    add_('Articles', { id: id, category: cat, title: judul, body: isi, image_url: img, created_at: iso_(), updated_by: u.nama, deleted: '' });
+    log_(u.email, 'tambah_artikel', id);
+  }
+  return true;
+}
+function hapusArtikel_(u, p) { setCell_('Articles', 'id', p.id, 'deleted', 'ya'); log_(u.email, 'hapus_artikel', p.id); return true; }
+function simpanAdmin_(u, p) {
+  const email = s_(p.email, 100).toLowerCase();
+  if (!/^\S+@\S+\.\S+$/.test(email)) throw new Error('Email tidak valid.');
+  if (ROLES.indexOf(p.role) < 0) throw new Error('Peran tidak valid.');
+  if (email === u.email.toLowerCase() && (p.role !== 'superadmin' || p.active === false)) throw new Error('Anda tidak bisa menurunkan atau menonaktifkan akun sendiri.');
+  const ada = rows_('Admin_Users').filter(a => String(a.email).toLowerCase() === email)[0];
+  if (!ada && String(p.sandi || '').length < 10) throw new Error('Sandi awal minimal 10 karakter.');
+  upsertAdmin_(email, s_(p.nama, 60) || email, p.role, p.sandi || null, p.active !== false);
+  log_(u.email, 'kelola_admin', email + ' (' + p.role + ')'); return true;
+}
+
+/* ================= UTIL ================= */
+function db_() { return SpreadsheetApp.openById(prop_('DB_ID')); }
+function prop_(k) { const v = PropertiesService.getScriptProperties().getProperty(k); if (!v) throw new Error('Jalankan fungsi setup() dulu.'); return v; }
+function iso_() { return new Date().toISOString(); }
+function s_(v, max) { return String(v == null ? '' : v).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').trim().slice(0, max); }
+function safeUrl_(u) { u = s_(u, 300); return /^https?:\/\//i.test(u) ? u : ''; }
+function cell_(v) { return typeof v === 'string' && /^[=+\-@]/.test(v) ? "'" + v : v; }   // cegah formula injection
+function rows_(name) {
+  const sh = db_().getSheetByName(name), v = sh.getDataRange().getValues(); if (v.length < 2) return [];
+  const h = v[0]; return v.slice(1).map(r => { const o = {}; h.forEach((k, i) => o[k] = r[i] instanceof Date ? r[i].toISOString() : r[i]); return o; });
+}
+function add_(name, obj) { const sh = db_().getSheetByName(name); sh.appendRow(SHEETS[name].map(k => k === 'whatsapp' ? obj[k] : cell_(obj[k] == null ? '' : obj[k]))); }
+function setCell_(name, keyCol, keyVal, col, val) {
+  const sh = db_().getSheetByName(name), v = sh.getDataRange().getValues(), h = v[0], ki = h.indexOf(keyCol), ci = h.indexOf(col);
+  for (let i = 1; i < v.length; i++) if (String(v[i][ki]) === String(keyVal)) { sh.getRange(i + 1, ci + 1).setValue(cell_(val)); return; }
+  throw new Error('Data tidak ditemukan.');
+}
+function statusDari_(t, hist) {
+  const h = (hist || rows_('Report_History')).filter(x => x.ticket === t).sort((a,b) => a.created_at < b.created_at ? -1 : 1);
+  return h.length ? h[h.length - 1].status : STATUS[0];
+}
+function nomorTiket_() {
+  const pr = PropertiesService.getScriptProperties(), n = Number(pr.getProperty('SEQ') || 0) + 1; pr.setProperty('SEQ', String(n));
+  return 'SGP-' + Utilities.formatDate(new Date(), 'Asia/Jakarta', 'yyMMdd') + '-' + ('000' + n).slice(-4);
+}
+function hash_(salt, pw) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, salt + pw, Utilities.Charset.UTF_8)
+    .map(b => ('0' + (b < 0 ? b + 256 : b).toString(16)).slice(-2)).join('');
+}
+function upsertAdmin_(email, nama, role, sandi, active) {
+  const sh = db_().getSheetByName('Admin_Users'), v = sh.getDataRange().getValues();
+  for (let i = 1; i < v.length; i++) if (String(v[i][0]).toLowerCase() === email.toLowerCase()) {
+    sh.getRange(i + 1, 2, 1, 2).setValues([[nama, role]]); sh.getRange(i + 1, 6).setValue(active !== false);
+    if (sandi) { const salt = Utilities.getUuid(); sh.getRange(i + 1, 4, 1, 2).setValues([[salt, hash_(salt, sandi)]]); }
+    return;
+  }
+  const salt = Utilities.getUuid(); sh.appendRow([email, nama, role, salt, hash_(salt, sandi), true, iso_()]);
+}
+function simpanFoto_(ticket, type, f) {
+  const ok = ['image/jpeg', 'image/png', 'image/webp'];
+  if (ok.indexOf(f.type) < 0) throw new Error('Foto harus JPG, PNG, atau WebP.');
+  const bytes = Utilities.base64Decode(f.data);
+  if (bytes.length > CFG.MAX_FOTO_BYTE) throw new Error('Ukuran foto maksimal 3 MB.');
+  const ext = f.type === 'image/png' ? 'png' : f.type === 'image/webp' ? 'webp' : 'jpg';
+  const file = DriveApp.getFolderById(prop_('FOLDER_ID')).createFile(Utilities.newBlob(bytes, f.type, ticket + '-' + type + '.' + ext));
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  add_('Report_Documents', { id: Utilities.getUuid(), ticket: ticket, type: type, url: 'https://drive.google.com/uc?export=view&id=' + file.getId(), file_name: file.getName(), created_at: iso_() });
+}
+function kirim_(to, sub, body) { try { MailApp.sendEmail({ to: to, subject: sub, body: body, name: 'SIGAP KLHP BEM UNJA' }); } catch (e) { log_('Sistem', 'email_gagal', String(e)); } }
+function log_(actor, action, detail) { try { add_('Activity_Log', { ts: iso_(), actor: actor, action: action, detail: detail }); } catch (e) {} }
